@@ -3,12 +3,12 @@
     "games": {
       "$code": {
         ".read": "auth != null && (data.child('players/red/uid').val() === auth.uid || data.child('players/black/uid').val() === auth.uid)",
-        ".write": "auth != null && ((!data.exists() && $code.matches(/^[ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9]$/) && newData.child('meta/status').val() === 'waiting' && !newData.child('moves').exists() && !newData.child('result').exists() && ((newData.child('meta/hostColor').val() === 'red' && newData.child('players/red/uid').val() === auth.uid && !newData.child('players/black').exists()) || (newData.child('meta/hostColor').val() === 'black' && newData.child('players/black/uid').val() === auth.uid && !newData.child('players/red').exists()))) || (data.exists() && !newData.exists() && data.child('meta/status').val() !== 'playing' && (data.child('players/red/uid').val() === auth.uid || data.child('players/black/uid').val() === auth.uid)))",
+        ".write": "auth != null && (((!data.exists() || (data.child('meta/status').val() !== 'playing' && data.child('meta/createdAt').val() < now - 3600000) || data.child('meta/createdAt').val() < now - 86400000) && ($code.matches(/^[0-9][0-9][0-9][0-9]$/) || $code.matches(/^[ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9]$/)) && newData.child('meta/status').val() === 'waiting' && !newData.child('moves').exists() && !newData.child('result').exists() && ((newData.child('meta/hostColor').val() === 'red' && newData.child('players/red/uid').val() === auth.uid && !newData.child('players/black').exists()) || (newData.child('meta/hostColor').val() === 'black' && newData.child('players/black/uid').val() === auth.uid && !newData.child('players/red').exists()))) || (data.exists() && !newData.exists() && ((data.child('meta/status').val() !== 'playing' && (data.child('players/red/uid').val() === auth.uid || data.child('players/black/uid').val() === auth.uid || data.child('meta/createdAt').val() < now - 3600000)) || data.child('meta/createdAt').val() < now - 86400000)))",
         "meta": {
           ".read": "auth != null",
           "status": {
             ".write": "auth != null && (data.parent().parent().child('players/red/uid').val() === auth.uid || data.parent().parent().child('players/black/uid').val() === auth.uid)",
-            ".validate": "newData.val() === 'finished' || (newData.val() === 'playing' && data.val() !== 'finished' && newData.parent().parent().child('players/red/uid').exists() && newData.parent().parent().child('players/black/uid').exists()) || (newData.val() === 'waiting' && !data.exists())"
+            ".validate": "newData.val() === 'finished' || (newData.val() === 'playing' && data.val() !== 'finished' && newData.parent().parent().child('players/red/uid').exists() && newData.parent().parent().child('players/black/uid').exists()) || (newData.val() === 'waiting' && !newData.parent().parent().child('moves').exists() && !newData.parent().parent().child('result').exists() && (!data.exists() || (data.val() !== 'playing' && data.parent().child('createdAt').val() < now - 3600000) || data.parent().child('createdAt').val() < now - 86400000))"
           },
           "startedAt": {
             ".write": "auth != null && !data.exists() && (data.parent().parent().child('players/red/uid').val() === auth.uid || data.parent().parent().child('players/black/uid').val() === auth.uid)",
@@ -35,6 +35,7 @@
               ".validate": "newData.isString() && newData.val() === auth.uid"
             },
             "connected": {
+              ".read": "auth != null",
               ".validate": "newData.isBoolean()"
             },
             "$other": {
@@ -81,6 +82,28 @@
           "$other": {
             ".validate": false
           }
+        }
+      }
+    },
+    "matchmaking": {
+      ".read": "auth != null",
+      "$code": {
+        ".write": "auth != null && ((newData.exists() && ($code.matches(/^[0-9][0-9][0-9][0-9]$/) || $code.matches(/^[ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9][ABCDEFGHJKMNPQRSTUVWXYZ2-9]$/)) && newData.child('uid').val() === auth.uid && root.child('games').child($code).child('meta/status').val() === 'waiting' && ((root.child('games').child($code).child('meta/hostColor').val() === 'red' && root.child('games').child($code).child('players/red/uid').val() === auth.uid) || (root.child('games').child($code).child('meta/hostColor').val() === 'black' && root.child('games').child($code).child('players/black/uid').val() === auth.uid))) || (!newData.exists() && (!data.exists() || data.child('uid').val() === auth.uid || root.child('games').child($code).child('players/red/uid').val() === auth.uid || root.child('games').child($code).child('players/black/uid').val() === auth.uid || !root.child('games').child($code).exists() || root.child('games').child($code).child('meta/status').val() !== 'waiting' || (root.child('games').child($code).child('meta/hostColor').val() === 'red' && root.child('games').child($code).child('players/red/connected').val() !== true) || (root.child('games').child($code).child('meta/hostColor').val() === 'black' && root.child('games').child($code).child('players/black/connected').val() !== true) || data.child('createdAt').val() < now - 300000)))",
+        ".validate": "newData.hasChildren(['code', 'uid', 'createdAt'])",
+        "code": {
+          ".validate": "newData.val() === $code"
+        },
+        "uid": {
+          ".validate": "newData.isString() && newData.val() === auth.uid"
+        },
+        "hostColor": {
+          ".validate": "newData.val() === 'red' || newData.val() === 'black'"
+        },
+        "createdAt": {
+          ".validate": "newData.val() === now"
+        },
+        "$other": {
+          ".validate": false
         }
       }
     }

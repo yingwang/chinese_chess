@@ -2,13 +2,19 @@ import { PieceColor, PieceType } from './model.js';
 import { GameController, AI_DIFFICULTY, GAME_MODE } from './controller.js';
 import { BoardView } from './view.js';
 import { SoundManager } from './audio.js';
-import { OnlineManager, CODE_LENGTH, normalizeCode, isValidCode, completeResult } from './online.js';
+import {
+    OnlineManager, CODE_LENGTH, LEGACY_CODE_LENGTH,
+    normalizeCode, isNumericCode, isLegacyCode, isValidCode,
+    extractCode, buildInviteLink, completeResult,
+} from './online.js';
 import { t, toggleLang, getLang, setLang } from './i18n.js';
 
 // DOM elements
 const canvas = document.getElementById('board-canvas');
 const statusEl = document.getElementById('status');
 const newGameBtn = document.getElementById('new-game-btn');
+const onlineBtn = document.getElementById('online-btn');
+const newGameOnlineBtn = document.getElementById('new-game-online-btn');
 const undoBtn = document.getElementById('undo-btn');
 const settingsBtn = document.getElementById('settings-btn');
 const soundBtn = document.getElementById('sound-btn');
@@ -32,19 +38,22 @@ const resignBtn = document.getElementById('resign-btn');
 
 // Online dialog elements
 const onlineDialog = document.getElementById('online-dialog');
-const onlineMenu = document.getElementById('online-menu');
+const onlineEntry = document.getElementById('online-entry');
 const onlineWaiting = document.getElementById('online-waiting');
-const onlineJoin = document.getElementById('online-join');
+const onlineRoomCodeBlock = document.getElementById('online-room-code-block');
+const onlineWaitingText = document.getElementById('online-waiting-text');
+const quickMatchBtn = document.getElementById('quick-match-btn');
 const createGameBtn = document.getElementById('create-game-btn');
-const joinGameBtn = document.getElementById('join-game-btn');
+const hostRedBtn = document.getElementById('host-red-btn');
+const hostBlackBtn = document.getElementById('host-black-btn');
+const pasteJoinBtn = document.getElementById('paste-join-btn');
 const onlineBackBtn = document.getElementById('online-back-btn');
 const roomCodeDisplay = document.getElementById('room-code-display');
 const copyCodeBtn = document.getElementById('copy-code-btn');
+const shareLinkBtn = document.getElementById('share-link-btn');
 const cancelOnlineBtn = document.getElementById('cancel-online-btn');
 const joinCodeInput = document.getElementById('join-code-input');
 const joinError = document.getElementById('join-error');
-const confirmJoinBtn = document.getElementById('confirm-join-btn');
-const joinBackBtn = document.getElementById('join-back-btn');
 
 // Initialize
 const boardView = new BoardView(canvas);
@@ -501,18 +510,21 @@ document.getElementById('game-over-review-btn').addEventListener('click', () => 
 
 // === New Game dialog ===
 
+function confirmLeaveOnlineIfActive() {
+    if (!isOnlineGame) return true;
+    const live = !controller.gameOver;
+    if (live && !confirm(t('leaveOnlineConfirm'))) return false;
+    if (live) { controller.gameOver = true; onlineManager.resign(); }
+    onlineManager.leave(!live);
+    isOnlineGame = false;
+    stopTimer();
+    updateResignButton();
+    return true;
+}
+
 function showNewGameDialog() {
     clearTimeout(gameOverTimer);
-    if (isOnlineGame) {
-        // Leaving a game still being played resigns it; the opponent is not left waiting.
-        const live = !controller.gameOver;
-        if (live && !confirm(t('leaveOnlineConfirm'))) return;
-        if (live) { controller.gameOver = true; onlineManager.resign(); }
-        onlineManager.leave(!live);
-        isOnlineGame = false;
-        stopTimer();
-        updateResignButton();
-    }
+    if (!confirmLeaveOnlineIfActive()) return;
     updateDialogVisibility();
     newGameDialog.classList.remove('hidden');
 }
@@ -557,100 +569,272 @@ startGameBtn.addEventListener('click', () => {
     soundManager.startBackgroundMusic();
 });
 
-// === Online dialog ===
+// === Online dialog (Single-Screen Entry) ===
 
-function showOnlineDialog() {
-    onlineMenu.style.display = '';
+let selectedHostColor = 'red';
+let onlineBusy = false;
+
+function setHostColorSelection(color) {
+    selectedHostColor = color === 'black' ? 'black' : 'red';
+    hostRedBtn.classList.toggle('active', selectedHostColor === 'red');
+    hostBlackBtn.classList.toggle('active', selectedHostColor === 'black');
+}
+
+hostRedBtn.addEventListener('click', () => setHostColorSelection('red'));
+hostBlackBtn.addEventListener('click', () => setHostColorSelection('black'));
+
+function setOnlineControlsDisabled(disabled) {
+    quickMatchBtn.disabled = disabled;
+    createGameBtn.disabled = disabled;
+    hostRedBtn.disabled = disabled;
+    hostBlackBtn.disabled = disabled;
+    pasteJoinBtn.disabled = disabled;
+    joinCodeInput.disabled = disabled;
+}
+
+function setJoinFeedback(text, isError = true) {
+    joinError.style.color = isError ? '#e06060' : 'var(--accent)';
+    joinError.textContent = text;
+}
+
+function showOnlineDialog(prefillCode = '') {
+    clearTimeout(gameOverTimer);
+    if (!confirmLeaveOnlineIfActive()) return;
+    newGameDialog.classList.add('hidden');
+    gameOverDialog.classList.add('hidden');
+    onlineEntry.style.display = '';
     onlineWaiting.style.display = 'none';
-    onlineJoin.style.display = 'none';
-    joinError.textContent = '';
+    setOnlineControlsDisabled(false);
+    onlineBusy = false;
+    setJoinFeedback('', true);
+    joinCodeInput.value = prefillCode;
     onlineDialog.classList.remove('hidden');
 }
 
-createGameBtn.addEventListener('click', async () => {
-    onlineMenu.style.display = 'none';
-    onlineWaiting.style.display = '';
-    roomCodeDisplay.textContent = '...';
+onlineBtn.addEventListener('click', () => showOnlineDialog());
+newGameOnlineBtn.addEventListener('click', () => showOnlineDialog());
+
+function prepareWaitingHost(color) {
+    isOnlineGame = true;
+    const myPieceColor = color === 'black' ? PieceColor.BLACK : PieceColor.RED;
+    controller.setGameMode(GAME_MODE.ONLINE);
+    controller.setOnlineColor(myPieceColor);
+    moveHistoryEl.innerHTML = '';
+}
+
+function startJoinedOnlineSession(color) {
+    isOnlineGame = true;
+    const myPieceColor = color === 'black' ? PieceColor.BLACK : PieceColor.RED;
+    controller.setGameMode(GAME_MODE.ONLINE);
+    controller.setOnlineColor(myPieceColor);
+    leaveFinishedGame();
+    controller.startNewGame();
+    boardView.setFlipped(myPieceColor === PieceColor.BLACK);
+    onlineManager.startListening(); // AFTER startNewGame
+
+    onlineDialog.classList.add('hidden');
+    infoPanel.classList.remove('hidden');
+    moveHistoryEl.innerHTML = '';
+    startTimer();
+    updateResignButton();
+    updateStatus();
+    soundManager.startBackgroundMusic();
+}
+
+quickMatchBtn.addEventListener('click', async () => {
+    if (onlineBusy) return;
+    onlineBusy = true;
+    setOnlineControlsDisabled(true);
+    setJoinFeedback(t('connecting'), false);
     statusEl.textContent = t('connecting');
 
     try {
-        const { gameCode, color } = await onlineManager.createGame('red');
-        roomCodeDisplay.textContent = gameCode;
+        const { color, matched } = await onlineManager.quickMatch();
+        if (matched) {
+            startJoinedOnlineSession(color);
+        } else {
+            prepareWaitingHost(color);
+            onlineEntry.style.display = 'none';
+            onlineRoomCodeBlock.style.display = 'none';
+            onlineWaitingText.dataset.i18n = 'matchingOpponent';
+            onlineWaitingText.textContent = t('matchingOpponent');
+            onlineWaiting.style.display = '';
+        }
+    } catch (e) {
+        console.error('Quick match failed:', e);
+        setJoinFeedback(e.message || t('invalidCode'), true);
+    } finally {
+        onlineBusy = false;
+        setOnlineControlsDisabled(false);
+    }
+});
 
-        isOnlineGame = true;
-        controller.setGameMode(GAME_MODE.ONLINE);
-        controller.setOnlineColor(PieceColor.RED);
-        moveHistoryEl.innerHTML = '';
+createGameBtn.addEventListener('click', async () => {
+    if (onlineBusy) return;
+    onlineBusy = true;
+    setOnlineControlsDisabled(true);
+    onlineEntry.style.display = 'none';
+    onlineRoomCodeBlock.style.display = '';
+    onlineWaitingText.dataset.i18n = 'waiting';
+    onlineWaitingText.textContent = t('waiting');
+    onlineWaiting.style.display = '';
+    roomCodeDisplay.textContent = '····';
+    copyCodeBtn.textContent = t('copyCode');
+    shareLinkBtn.textContent = t('shareLink');
+    statusEl.textContent = t('connecting');
+
+    try {
+        const { gameCode, color } = await onlineManager.createGame(selectedHostColor);
+        roomCodeDisplay.textContent = gameCode;
+        prepareWaitingHost(color);
     } catch (e) {
         console.error('Create game failed:', e);
-        onlineMenu.style.display = '';
+        onlineEntry.style.display = '';
         onlineWaiting.style.display = 'none';
-        joinError.textContent = e.message;
+        setJoinFeedback(e.message, true);
+    } finally {
+        onlineBusy = false;
+        setOnlineControlsDisabled(false);
     }
 });
 
 copyCodeBtn.addEventListener('click', () => {
-    const code = roomCodeDisplay.textContent;
+    const code = normalizeCode(roomCodeDisplay.textContent);
+    if (!isValidCode(code)) return;
     navigator.clipboard.writeText(code).then(() => {
         copyCodeBtn.textContent = t('codeCopied');
-        setTimeout(() => copyCodeBtn.textContent = t('copyCode'), 2000);
+        setTimeout(() => { copyCodeBtn.textContent = t('copyCode'); }, 2000);
     });
 });
 
+shareLinkBtn.addEventListener('click', async () => {
+    const code = normalizeCode(roomCodeDisplay.textContent);
+    if (!isValidCode(code)) return;
+    const link = buildInviteLink(code);
+    if (navigator.share) {
+        try {
+            await navigator.share({
+                title: t('title'),
+                text: `${t('shareText')}${code}`,
+                url: link,
+            });
+            return;
+        } catch (e) {
+            if (e && e.name === 'AbortError') return;
+        }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(link);
+        shareLinkBtn.textContent = t('linkCopied');
+        setTimeout(() => { shareLinkBtn.textContent = t('shareLink'); }, 2000);
+    }
+});
+
 cancelOnlineBtn.addEventListener('click', () => {
-    // Nobody joined: the room is deleted.
     onlineManager.leave(false);
     isOnlineGame = false;
     onlineDialog.classList.add('hidden');
 });
 
-joinGameBtn.addEventListener('click', () => {
-    onlineMenu.style.display = 'none';
-    onlineJoin.style.display = '';
-    joinCodeInput.value = '';
-    joinError.textContent = '';
-    joinCodeInput.focus();
-});
-
-confirmJoinBtn.addEventListener('click', async () => {
-    const code = normalizeCode(joinCodeInput.value);
+async function attemptJoin(rawInput) {
+    if (onlineBusy) return;
+    const code = extractCode(rawInput) || normalizeCode(rawInput);
     if (!isValidCode(code)) {
-        joinError.textContent = t('invalidCode');
+        setJoinFeedback(t('invalidCode'), true);
         return;
     }
 
-    joinError.textContent = t('connecting');
+    joinCodeInput.value = code;
+    onlineBusy = true;
+    setOnlineControlsDisabled(true);
+    setJoinFeedback(t('connecting'), false);
+
     try {
-        const { gameCode, color } = await onlineManager.joinGame(code);
-
-        isOnlineGame = true;
-        const myPieceColor = color === 'red' ? PieceColor.RED : PieceColor.BLACK;
-        controller.setGameMode(GAME_MODE.ONLINE);
-        controller.setOnlineColor(myPieceColor);
-        leaveFinishedGame();
-        controller.startNewGame();
-    boardView.setFlipped(isOnlineGame && controller.myColor === PieceColor.BLACK);
-        onlineManager.startListening(); // AFTER startNewGame
-
-        onlineDialog.classList.add('hidden');
-        infoPanel.classList.remove('hidden');
-        moveHistoryEl.innerHTML = '';
-        startTimer();
-        updateResignButton();
-        updateStatus();
-        soundManager.startBackgroundMusic();
+        const { color } = await onlineManager.joinGame(code);
+        startJoinedOnlineSession(color);
     } catch (e) {
         console.error('Join game failed:', e);
-        if (e.message === 'INVALID_CODE') joinError.textContent = t('invalidCode');
-        else if (e.message === 'GAME_FULL') joinError.textContent = t('gameFull');
-        else if (e.message === 'GAME_FINISHED') joinError.textContent = t('gameFinished');
-        else joinError.textContent = e.message;
+        if (e.message === 'INVALID_CODE') setJoinFeedback(t('invalidCode'), true);
+        else if (e.message === 'GAME_FULL') setJoinFeedback(t('gameFull'), true);
+        else if (e.message === 'GAME_FINISHED') setJoinFeedback(t('gameFinished'), true);
+        else setJoinFeedback(e.message, true);
+        joinCodeInput.focus();
+        joinCodeInput.select();
+    } finally {
+        onlineBusy = false;
+        setOnlineControlsDisabled(false);
+    }
+}
+
+joinCodeInput.addEventListener('paste', (e) => {
+    const pasted = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+    const code = extractCode(pasted);
+    if (code) {
+        e.preventDefault();
+        joinCodeInput.value = code;
+        attemptJoin(code);
     }
 });
 
-joinBackBtn.addEventListener('click', () => {
-    onlineJoin.style.display = 'none';
-    onlineMenu.style.display = '';
+joinCodeInput.addEventListener('input', () => {
+    setJoinFeedback('', true);
+    const raw = joinCodeInput.value;
+    if (raw.length > LEGACY_CODE_LENGTH) {
+        const extracted = extractCode(raw);
+        if (extracted) {
+            joinCodeInput.value = extracted;
+            attemptJoin(extracted);
+            return;
+        }
+    }
+    const norm = normalizeCode(raw);
+    if (/^[0-9]*$/.test(norm)) {
+        const digits = norm.slice(0, CODE_LENGTH);
+        if (joinCodeInput.value !== digits) joinCodeInput.value = digits;
+        if (isNumericCode(digits)) attemptJoin(digits);
+    } else {
+        const legacy = norm.slice(0, LEGACY_CODE_LENGTH);
+        if (joinCodeInput.value !== legacy) joinCodeInput.value = legacy;
+        if (isLegacyCode(legacy)) attemptJoin(legacy);
+    }
+});
+
+joinCodeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        attemptJoin(joinCodeInput.value);
+    }
+});
+
+pasteJoinBtn.addEventListener('click', async () => {
+    if (onlineBusy) return;
+    const typedCode = extractCode(joinCodeInput.value);
+    if (navigator.clipboard && navigator.clipboard.readText) {
+        try {
+            const clip = await navigator.clipboard.readText();
+            const clipCode = extractCode(clip);
+            if (clipCode) {
+                joinCodeInput.value = clipCode;
+                attemptJoin(clipCode);
+                return;
+            }
+            if (typedCode) {
+                attemptJoin(typedCode);
+                return;
+            }
+            setJoinFeedback(t('clipboardNoCode'), true);
+            joinCodeInput.focus();
+            return;
+        } catch (_) {
+            // Fall through when browser blocks direct clipboard read
+        }
+    }
+    if (typedCode) {
+        attemptJoin(typedCode);
+    } else {
+        setJoinFeedback(t('clipboardDenied'), true);
+        joinCodeInput.focus();
+    }
 });
 
 onlineBackBtn.addEventListener('click', () => {
@@ -685,14 +869,13 @@ controller.startNewGame();
 showNewGameDialog();
 statusEl.textContent = t('selectSettings');
 
-// A shared link (?room=CODE, from the Android app's share sheet) opens the join form with the
-// code filled in; joining is still the player's tap.
-const sharedCode = normalizeCode(new URLSearchParams(location.search).get('room'));
+// A shared link (?room=CODE, 4-digit numeric or legacy 6-char) opens Online and joins directly.
+const rawRoomParam = new URLSearchParams(location.search).get('room') || '';
+const sharedCode = extractCode(rawRoomParam) || normalizeCode(rawRoomParam);
 if (isValidCode(sharedCode)) {
-    newGameDialog.classList.add('hidden');
-    showOnlineDialog();
-    onlineMenu.style.display = 'none';
-    onlineJoin.style.display = '';
-    joinCodeInput.value = sharedCode;
+    const cleanUrl = new URL(location.href);
+    cleanUrl.searchParams.delete('room');
+    history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+    showOnlineDialog(sharedCode);
+    attemptJoin(sharedCode);
 }
-joinCodeInput.maxLength = CODE_LENGTH + 2;

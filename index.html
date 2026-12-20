@@ -252,6 +252,122 @@
         .modal-content > button:hover {
             background: var(--btn-active);
         }
+        .dialog-buttons button:disabled,
+        .online-card button:disabled {
+            opacity: 0.55;
+            cursor: default;
+        }
+        .online-card {
+            width: min(330px, 84vw);
+        }
+        .online-primary-btn {
+            width: 100%;
+            background: var(--accent-bg);
+            color: var(--accent);
+            border: 1.5px solid var(--accent);
+            border-radius: 10px;
+            padding: 12px 14px;
+            cursor: pointer;
+            font-family: inherit;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 3px;
+            transition: background 0.2s;
+        }
+        .online-primary-btn:hover { background: var(--btn-hover); }
+        .online-primary-title { font-size: 1.1em; font-weight: bold; }
+        .online-primary-sub { font-size: 0.8em; color: var(--text-muted); }
+        .online-divider {
+            height: 1px;
+            background: var(--input-border);
+            margin: 14px 0;
+        }
+        .online-create-row {
+            display: flex;
+            gap: 8px;
+            align-items: stretch;
+        }
+        .online-action-btn {
+            flex: 1;
+            background: var(--btn-hover);
+            color: var(--accent);
+            border: 1px solid var(--accent-dim);
+            border-radius: 8px;
+            padding: 9px 12px;
+            font-size: 1em;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .online-action-btn:hover { background: var(--btn-active); }
+        .side-toggle {
+            display: inline-flex;
+            border: 1px solid var(--input-border);
+            border-radius: 8px;
+            overflow: hidden;
+            background: var(--input-bg);
+        }
+        .side-toggle button {
+            background: transparent;
+            color: var(--text-muted);
+            border: none;
+            padding: 8px 11px;
+            font-size: 0.9em;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .side-toggle button.active {
+            background: var(--accent-bg);
+            color: var(--accent);
+            font-weight: bold;
+        }
+        .online-join-label {
+            color: var(--text-muted);
+            font-size: 0.9em;
+            margin-bottom: 8px;
+        }
+        .online-join-row {
+            display: flex;
+            gap: 8px;
+            justify-content: center;
+            align-items: stretch;
+        }
+        #join-code-input {
+            background: var(--input-bg);
+            color: var(--text);
+            border: 1px solid var(--input-border);
+            border-radius: 8px;
+            padding: 8px 10px;
+            font-size: 1.35em;
+            text-align: center;
+            letter-spacing: 6px;
+            width: 155px;
+            font-family: inherit;
+            text-transform: uppercase;
+        }
+        .online-code-big {
+            font-size: 2.4em;
+            font-weight: bold;
+            color: var(--text);
+            letter-spacing: 10px;
+            padding-left: 10px;
+            margin: 6px 0 12px;
+        }
+        .online-share-row {
+            display: flex;
+            gap: 8px;
+            justify-content: center;
+        }
+        .online-share-row button {
+            background: var(--btn-hover);
+            color: var(--accent);
+            border: 1px solid var(--accent-dim);
+            border-radius: 8px;
+            padding: 7px 14px;
+            font-size: 0.92em;
+            cursor: pointer;
+            font-family: inherit;
+        }
     </style>
 </head>
 <body>
@@ -272,6 +388,7 @@
         </div>
         <div id="controls">
             <button id="new-game-btn" data-i18n="newGame">新游戏</button>
+            <button id="online-btn" data-i18n="online">在线对战</button>
             <button id="undo-btn" data-i18n="undo">悔棋</button>
             <button id="resign-btn" class="hidden" data-i18n="resign">认输</button>
             <button id="settings-btn" data-i18n="settings">设置</button>
@@ -328,38 +445,52 @@
             </div>
             <div class="dialog-buttons">
                 <button id="start-game-btn" data-i18n="start">开始</button>
+                <button id="new-game-online-btn" data-i18n="online">在线对战</button>
                 <button id="cancel-btn" data-i18n="cancel">取消</button>
             </div>
         </div>
     </div>
 
-    <!-- Online Game Dialog -->
+    <!-- Online Game Dialog (Single-Screen Entry) -->
     <div id="online-dialog" class="modal hidden">
-        <div class="modal-content">
+        <div class="modal-content online-card">
             <h2 data-i18n="online">在线对战</h2>
-            <div id="online-menu">
-                <div class="dialog-buttons" style="flex-direction:column;gap:12px">
-                    <button id="create-game-btn" data-i18n="createGame">创建房间</button>
-                    <button id="join-game-btn" data-i18n="joinGameBtn">加入房间</button>
-                    <button id="online-back-btn" data-i18n="cancel">取消</button>
+            <div id="online-entry">
+                <button id="quick-match-btn" class="online-primary-btn" type="button">
+                    <span class="online-primary-title" data-i18n="quickMatch">快速匹配</span>
+                    <span class="online-primary-sub" data-i18n="quickMatchSub">免输房间号，自动配对在线棋友</span>
+                </button>
+                <div class="online-divider"></div>
+                <div class="online-create-row">
+                    <button id="create-game-btn" class="online-action-btn" type="button" data-i18n="friendRoom">好友建房</button>
+                    <div class="side-toggle" role="group">
+                        <button id="host-red-btn" class="active" type="button" data-i18n="playRed">执红</button>
+                        <button id="host-black-btn" type="button" data-i18n="playBlack">执黑</button>
+                    </div>
+                </div>
+                <div class="online-divider"></div>
+                <div class="online-join-label" data-i18n="enterCode">输入 4 位房间号自动加入</div>
+                <div class="online-join-row">
+                    <input id="join-code-input" type="text" inputmode="numeric" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="0000">
+                    <button id="paste-join-btn" class="online-action-btn" style="flex:0 0 auto;padding:8px 12px" type="button" data-i18n="pasteJoin">粘贴加入</button>
+                </div>
+                <p id="join-error" style="color:#e06060;margin:8px 0 0;min-height:1.2em;font-size:0.9em"></p>
+                <div class="dialog-buttons" style="margin-top:12px">
+                    <button id="online-back-btn" type="button" data-i18n="cancel">取消</button>
                 </div>
             </div>
             <div id="online-waiting" style="display:none">
-                <p data-i18n="gameCode" style="color:var(--accent);font-size:1.1em">房间号:</p>
-                <p id="room-code-display" style="font-size:2em;color:var(--text);letter-spacing:8px;margin:8px 0"></p>
-                <button id="copy-code-btn" style="background:var(--btn-hover);color:var(--accent);border:1px solid var(--accent-dim);border-radius:6px;padding:6px 16px;cursor:pointer;font-family:inherit" data-i18n="copyCode">复制</button>
-                <p style="margin-top:12px;color:var(--text-dim)" data-i18n="waiting">等待对手加入...</p>
-                <div class="dialog-buttons" style="margin-top:16px">
-                    <button id="cancel-online-btn" data-i18n="cancel">取消</button>
+                <div id="online-room-code-block">
+                    <p data-i18n="gameCode" style="color:var(--accent);font-size:1.05em;margin-bottom:4px">房间号:</p>
+                    <div id="room-code-display" class="online-code-big"></div>
+                    <div class="online-share-row">
+                        <button id="copy-code-btn" type="button" data-i18n="copyCode">复制房间号</button>
+                        <button id="share-link-btn" type="button" data-i18n="shareLink">分享链接</button>
+                    </div>
                 </div>
-            </div>
-            <div id="online-join" style="display:none">
-                <p data-i18n="enterCode" style="color:var(--text-muted);margin-bottom:8px">输入房间号</p>
-                <input id="join-code-input" type="text" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" style="background:var(--input-bg);color:var(--text);border:1px solid var(--input-border);border-radius:6px;padding:10px;font-size:1.5em;text-align:center;letter-spacing:6px;width:200px;font-family:inherit;text-transform:uppercase" placeholder="______">
-                <p id="join-error" style="color:#e06060;margin-top:8px;min-height:1.2em"></p>
-                <div class="dialog-buttons">
-                    <button id="confirm-join-btn" data-i18n="joinGameBtn">加入</button>
-                    <button id="join-back-btn" data-i18n="cancel">取消</button>
+                <p id="online-waiting-text" style="margin-top:14px;color:var(--text-dim)" data-i18n="waiting">等待对手加入...</p>
+                <div class="dialog-buttons" style="margin-top:16px">
+                    <button id="cancel-online-btn" type="button" data-i18n="cancel">取消</button>
                 </div>
             </div>
         </div>

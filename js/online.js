@@ -1,30 +1,93 @@
 /**
  * Firebase online multiplayer for Chinese Chess.
- * Handles game creation, joining, move sync, and presence.
+ * Handles 4-digit room creation (with legacy 6-char compatibility), quick match,
+ * joining, move sync, and presence.
  */
 import { firebaseConfig } from './firebase-config.js';
 import { Position, Move, PieceColor } from './model.js';
 
-// No I, L, O, 0 or 1. The Android app (online/OnlineProtocol.kt) uses the same alphabet and length,
-// and the database rules accept only codes of this shape.
-const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-export const CODE_LENGTH = 6;
+// New rooms use 4 numeric digits (0000-9999). Legacy 6-character alphanumeric codes
+// (no I, L, O, 0 or 1) remain accepted for joining and deep links.
+export const CODE_LENGTH = 4;
+export const LEGACY_CODE_LENGTH = 6;
+export const LEGACY_CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
-function generateCode() {
+export const STALE_ROOM_MS = 3_600_000;          // 1 hour for non-playing rooms
+export const ABANDONED_PLAYING_MS = 86_400_000;  // 24 hours for abandoned playing rooms
+export const QUICK_MATCH_MAX_AGE_MS = 300_000;   // 5 minutes for open quick-match entries
+export const SHARE_BASE_URL = 'https://yingwang.github.io/chinese_chess/';
+
+export function generateCode() {
   const bytes = new Uint32Array(CODE_LENGTH);
   crypto.getRandomValues(bytes);
   let code = '';
-  for (let i = 0; i < CODE_LENGTH; i++) code += CODE_CHARS[bytes[i] % CODE_CHARS.length];
+  for (let i = 0; i < CODE_LENGTH; i++) code += String(bytes[i] % 10);
   return code;
 }
 
-/** What was typed, upper-cased, without the spaces or dashes people add when reading it out. */
+/** Trim and strip spaces/dashes, upper-casing ASCII letters for legacy codes. */
 export function normalizeCode(input) {
-  return (input || '').toUpperCase().replace(/[\s-]/g, '');
+  return String(input || '').trim().toUpperCase().replace(/[\s-]/g, '');
+}
+
+export function isNumericCode(code) {
+  return typeof code === 'string' && /^[0-9]{4}$/.test(code);
+}
+
+export function isLegacyCode(code) {
+  return typeof code === 'string' &&
+    code.length === LEGACY_CODE_LENGTH &&
+    [...code].every(c => LEGACY_CODE_CHARS.includes(c));
 }
 
 export function isValidCode(code) {
-  return code.length === CODE_LENGTH && [...code].every(c => CODE_CHARS.includes(c));
+  return isNumericCode(code) || isLegacyCode(code);
+}
+
+/**
+ * Extract a valid 4-digit or legacy 6-character room code from raw user input,
+ * a full invite URL (?room=CODE), or a shared invite message. Returns '' if none found.
+ */
+export function extractCode(input) {
+  if (typeof input !== 'string') return '';
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+
+  const paramMatch = trimmed.match(/[?&]room=([A-Za-z0-9-]+)/i);
+  if (paramMatch) {
+    const fromParam = normalizeCode(paramMatch[1]);
+    if (isValidCode(fromParam)) return fromParam;
+  }
+
+  const whole = normalizeCode(trimmed);
+  if (isValidCode(whole)) return whole;
+
+  // Strip URLs before scanning free-form text so port numbers or years in unrelated URLs
+  // are never mistaken for a 4-digit room code.
+  const stripped = trimmed.replace(/https?:\/\/\S+/gi, ' ');
+  const m4 = stripped.match(/(?<![A-Za-z0-9])[0-9]{4}(?![A-Za-z0-9])/);
+  if (m4 && isNumericCode(m4[0])) return m4[0];
+
+  const m6 = stripped.match(/(?<![A-Za-z0-9])[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{6}(?![A-Za-z0-9])/);
+  if (m6 && isLegacyCode(m6[0])) return m6[0];
+
+  return '';
+}
+
+export function buildInviteLink(code, loc = (typeof location !== 'undefined' ? location : null)) {
+  const clean = normalizeCode(code);
+  if (loc && (loc.protocol === 'http:' || loc.protocol === 'https:')) {
+    return `${loc.origin}${loc.pathname}?room=${encodeURIComponent(clean)}`;
+  }
+  return `${SHARE_BASE_URL}?room=${encodeURIComponent(clean)}`;
+}
+
+export function isStaleRoomMeta(meta, serverNow) {
+  if (!meta || typeof meta.createdAt !== 'number') return false;
+  const age = serverNow - meta.createdAt;
+  if (meta.status !== 'playing' && age > STALE_ROOM_MS) return true;
+  if (age > ABANDONED_PLAYING_MS) return true;
+  return false;
 }
 
 function isPermissionDenied(e) {
@@ -35,12 +98,7 @@ function isPermissionDenied(e) {
 export const RESULT_TYPES = ['checkmate', 'stalemate', 'perpetualCheck', 'perpetualChase', 'repetition', 'resign'];
 
 /**
- * A result as read from the room, made whole. A stalemate (困毙: no legal move, not in check)
- * loses for the side that cannot move, and is written with its winner. Older pages, and the app
- * before 2.5.1, wrote it without one, as a draw; that winner is filled in here: the side stuck
- * is the one to move after the game's [moveCount] moves. A type this page does not know (one a
- * newer version may write) is taken as a draw with no winner, so the game still ends. Mirrors
- * OnlineProtocol.completeResult and decodeResult in the app.
+ * A result as read from the room, made whole. Mirrors OnlineProtocol.completeResult in the app.
  */
 export function completeResult(result, moveCount) {
   if (!result) return result;
@@ -49,12 +107,8 @@ export function completeResult(result, moveCount) {
   return { ...result, winner: moveCount % 2 === 0 ? 'black' : 'red' };
 }
 
-/**
- * How long the joiner has to write the start of the game (status and startedAt, just after taking
- * the seat) before the host writes it instead. The rules take only one startedAt, so the host
- * waits rather than race a joiner that is still on its way. Same as START_GRACE_MS in the app.
- */
 const START_GRACE_MS = 8000;
+const MAX_CODE_ATTEMPTS = 20;
 
 export class OnlineManager {
   constructor() {
@@ -64,15 +118,15 @@ export class OnlineManager {
     this.gameCode = null;
     this.myColor = null; // 'red' or 'black'
     this.gameRef = null;
+    this.matchRef = null;
     this.presenceListener = null;
-    this.appliedMoveCount = 0; // how many moves we've applied locally
+    this.appliedMoveCount = 0;
     this._onRemoteMove = null;
     this._onOpponentJoined = null;
     this._onOpponentConnection = null;
     this._onGameResult = null;
     this._listening = false;
     this._opponentJoined = false;
-    // Clocks: when the game started and when each move was written, by the server's clock.
     this.startedAt = null;
     this.moveTimes = [];
     this.serverOffset = 0;
@@ -90,7 +144,6 @@ export class OnlineManager {
     this.db = firebase.database();
     const result = await this.auth.signInAnonymously();
     this.uid = result.user.uid;
-    console.log('Firebase auth:', this.uid);
     this._offsetListener = this.db.ref('.info/serverTimeOffset').on('value', (snap) => {
       this.serverOffset = snap.val() || 0;
     });
@@ -98,16 +151,26 @@ export class OnlineManager {
 
   serverNow() { return Date.now() + this.serverOffset; }
 
-  async createGame(playerColor = 'red') {
+  async _allocateRoomCode() {
+    let staleCandidate = null;
+    for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
+      const candidate = generateCode();
+      const snap = await this.db.ref(`games/${candidate}/meta`).once('value');
+      if (!snap.exists()) return candidate;
+      if (isStaleRoomMeta(snap.val(), this.serverNow())) {
+        if (!staleCandidate) staleCandidate = candidate;
+        if (attempt >= 8) return staleCandidate;
+      }
+    }
+    if (staleCandidate) return staleCandidate;
+    throw new Error('NO_AVAILABLE_ROOM');
+  }
+
+  async createGame(playerColor = 'red', { quickMatch = false } = {}) {
     await this.initialize();
     this.cleanup();
 
-    let code, exists = true;
-    while (exists) {
-      code = generateCode();
-      const snap = await this.db.ref(`games/${code}/meta`).once('value');
-      exists = snap.exists();
-    }
+    const code = await this._allocateRoomCode();
 
     this.gameCode = code;
     this.myColor = playerColor;
@@ -119,7 +182,6 @@ export class OnlineManager {
         createdAt: firebase.database.ServerValue.TIMESTAMP,
         status: 'waiting',
         gameCode: code,
-        // Tells a joiner which seat is free: only the meta of a room is readable before joining.
         hostColor: playerColor,
       },
       players: {
@@ -127,16 +189,27 @@ export class OnlineManager {
       }
     });
 
+    if (quickMatch) {
+      this.matchRef = this.db.ref(`matchmaking/${code}`);
+      await this.matchRef.set({
+        code,
+        uid: this.uid,
+        hostColor: playerColor,
+        createdAt: firebase.database.ServerValue.TIMESTAMP,
+      });
+    }
+
     this._setupPresence();
 
-    // Wait for opponent (fire only once)
     const opponentColor = playerColor === 'red' ? 'black' : 'red';
     this._opponentJoined = false;
     this.gameRef.child(`players/${opponentColor}/uid`).on('value', (snap) => {
       if (snap.exists() && snap.val() && !this._opponentJoined) {
         this._opponentJoined = true;
-        // The joiner has set this already; repeated in case it was cut off in between, so the
-        // first move is taken. The start time follows if it is still missing a moment later.
+        this._clearMatchmakingEntry();
+        if (typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem('xiangqi_online', JSON.stringify({ code, color: playerColor }));
+        }
         this.gameRef.child('meta/status').set('playing').catch(() => {});
         this._startIfStalled(this.gameRef);
         this._setupOpponentPresence(opponentColor);
@@ -144,24 +217,30 @@ export class OnlineManager {
       }
     });
 
-    sessionStorage.setItem('xiangqi_online', JSON.stringify({ code, color: playerColor }));
+    if (!quickMatch && typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem('xiangqi_online', JSON.stringify({ code, color: playerColor }));
+    }
     return { gameCode: code, color: playerColor };
   }
 
-  async joinGame(code) {
+  async joinGame(rawCode) {
     await this.initialize();
     this.cleanup();
 
-    code = normalizeCode(code);
+    const code = extractCode(rawCode) || normalizeCode(rawCode);
+    if (!isValidCode(code)) throw new Error('INVALID_CODE');
+
     this.gameRef = this.db.ref(`games/${code}`);
 
-    // Before taking a seat only the room's meta can be read (database.rules.json): whether it is
-    // waiting, and which side the host took.
     const metaSnap = await this.gameRef.child('meta').once('value');
     if (!metaSnap.exists()) { this.gameRef = null; throw new Error('INVALID_CODE'); }
     const meta = metaSnap.val();
     if (meta.status === 'finished') { this.gameRef = null; throw new Error('GAME_FINISHED'); }
     if (meta.status !== 'waiting') { this.gameRef = null; throw new Error('GAME_FULL'); }
+    if (typeof meta.createdAt === 'number' && this.serverNow() - meta.createdAt > STALE_ROOM_MS) {
+      this.gameRef = null;
+      throw new Error('INVALID_CODE');
+    }
 
     const myColor = meta.hostColor === 'black' ? 'red' : 'black';
 
@@ -177,19 +256,18 @@ export class OnlineManager {
       this.gameRef = null;
       this.gameCode = null;
       this.myColor = null;
-      // Someone took the seat a moment ago.
       throw new Error(isPermissionDenied(e) ? 'GAME_FULL' : e.message);
     }
-    // The host is already seated.
+
     this._opponentJoined = true;
+    this.db.ref(`matchmaking/${code}`).remove().catch(() => {});
+
     try {
       await this.gameRef.child('meta').update({
         status: 'playing',
         startedAt: firebase.database.ServerValue.TIMESTAMP,
       });
     } catch (e) {
-      // Refused when the host has started the game already, having waited for this write and
-      // given up on it (_startIfStalled): the seat is ours and the game on, all this was for.
       if (!isPermissionDenied(e)) throw e;
       const now = (await this.gameRef.child('meta').once('value')).val() || {};
       if (now.status !== 'playing' || typeof now.startedAt !== 'number') throw e;
@@ -199,40 +277,95 @@ export class OnlineManager {
     const opponentColor = myColor === 'red' ? 'black' : 'red';
     this._setupOpponentPresence(opponentColor);
 
-    sessionStorage.setItem('xiangqi_online', JSON.stringify({ code, color: myColor }));
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem('xiangqi_online', JSON.stringify({ code, color: myColor }));
+    }
     return { gameCode: code, color: myColor };
   }
 
-  // Start listening for moves. Call AFTER controller.startNewGame().
+  /**
+   * Zero-code Quick Match: joins the oldest live waiting quick-match room (skipping and cleaning
+   * up disconnected/expired ghost entries), or creates a new waiting entry if none is open.
+   */
+  async quickMatch() {
+    await this.initialize();
+    this.cleanup();
+
+    const snap = await this.db.ref('matchmaking').once('value');
+    const raw = snap.val() || {};
+    const now = this.serverNow();
+
+    const entries = Object.entries(raw).sort(
+      (a, b) => ((a[1] && a[1].createdAt) || 0) - ((b[1] && b[1].createdAt) || 0)
+    );
+
+    for (const [rawKey, entry] of entries) {
+      const code = normalizeCode(rawKey);
+      if (!entry || entry.uid === this.uid) continue;
+
+      const tooOld = typeof entry.createdAt === 'number' && (now - entry.createdAt > QUICK_MATCH_MAX_AGE_MS);
+      if (!isValidCode(code) || tooOld) {
+        this.db.ref(`matchmaking/${rawKey}`).remove().catch(() => {});
+        continue;
+      }
+
+      const metaSnap = await this.db.ref(`games/${code}/meta`).once('value');
+      const meta = metaSnap.val();
+      if (!meta || meta.status !== 'waiting' ||
+          (typeof meta.createdAt === 'number' && now - meta.createdAt > QUICK_MATCH_MAX_AGE_MS)) {
+        this.db.ref(`matchmaking/${rawKey}`).remove().catch(() => {});
+        continue;
+      }
+
+      const hostColor = meta.hostColor === 'black' ? 'black' : 'red';
+      const connSnap = await this.db.ref(`games/${code}/players/${hostColor}/connected`).once('value');
+      if (connSnap.val() !== true) {
+        // Host disconnected without tearing down room — ignore and prune ghost entry.
+        this.db.ref(`matchmaking/${rawKey}`).remove().catch(() => {});
+        continue;
+      }
+
+      try {
+        const joined = await this.joinGame(code);
+        this.db.ref(`matchmaking/${rawKey}`).remove().catch(() => {});
+        return { ...joined, matched: true };
+      } catch (e) {
+        if (e.message === 'GAME_FULL' || e.message === 'INVALID_CODE' || e.message === 'GAME_FINISHED') {
+          this.db.ref(`matchmaking/${rawKey}`).remove().catch(() => {});
+          continue;
+        }
+        throw e;
+      }
+    }
+
+    const randomByte = new Uint8Array(1);
+    crypto.getRandomValues(randomByte);
+    const hostColor = (randomByte[0] & 1) === 0 ? 'red' : 'black';
+    const created = await this.createGame(hostColor, { quickMatch: true });
+    return { ...created, matched: false };
+  }
+
   startListening() {
     if (this._listening || !this.gameRef) return;
     this._listening = true;
     this.appliedMoveCount = 0;
 
-    // Use 'value' listener on entire moves node — more reliable than child_added
     this.gameRef.child('moves').on('value', (snap) => {
       const moves = snap.val();
       if (!moves) return;
 
-      // moves is an object like {0: {fromRow,...}, 1: {fromRow,...}, ...}
       const keys = Object.keys(moves).map(Number).sort((a, b) => a - b);
-
-      // Server time of every move, for the clocks (moves without one, from older pages, have none).
       this.moveTimes = keys.map(k => (moves[k] && typeof moves[k].t === 'number') ? moves[k].t : null);
 
-      // Process any moves we haven't applied yet
       for (const idx of keys) {
         if (idx < this.appliedMoveCount) continue;
 
-        // Is this our move or opponent's?
         const moveColor = idx % 2 === 0 ? 'red' : 'black';
         if (moveColor === this.myColor) {
-          // Our own move — just advance counter
           this.appliedMoveCount = idx + 1;
           continue;
         }
 
-        // Opponent's move
         const data = moves[idx];
         if (!data) continue;
 
@@ -241,29 +374,21 @@ export class OnlineManager {
         const move = new Move(from, to, null, null);
 
         this.appliedMoveCount = idx + 1;
-        console.log(`Remote move: #${idx} (${data.fromRow},${data.fromCol})→(${data.toRow},${data.toCol})`);
         if (this._onRemoteMove) this._onRemoteMove(move);
       }
     });
 
-    // Listen for game result
     this.gameRef.child('result').on('value', (snap) => {
       if (!snap.exists()) return;
-      // A resignation carries the server's time of it: both sides stop the clocks there.
       if (typeof snap.val().t === 'number') this.endedAt = snap.val().t;
       if (this._onGameResult) this._onGameResult(snap.val());
     });
 
-    // When the game started, for the clocks
     this.gameRef.child('meta/startedAt').on('value', (snap) => {
       this.startedAt = typeof snap.val() === 'number' ? snap.val() : null;
     });
   }
 
-  /**
-   * Red's and black's thinking time in ms, from the server's time of each move, so both players
-   * (and the Android app) show the same clocks. Mirrors OnlineProtocol.sideTimes in the app.
-   */
   getClocks(gameOver) {
     let red = 0, black = 0;
     let since = this.startedAt;
@@ -277,11 +402,6 @@ export class OnlineManager {
     return { red, black };
   }
 
-  /**
-   * If the joiner was cut off between taking the seat and starting the game, the clocks would
-   * never run: after START_GRACE_MS with no startedAt, the host writes it, with the status, in one
-   * update (the rules let a seated player write startedAt while it is missing).
-   */
   _startIfStalled(ref) {
     clearTimeout(this._startTimer);
     this._startTimer = setTimeout(async () => {
@@ -290,7 +410,6 @@ export class OnlineManager {
       try {
         const meta = (await ref.child('meta').once('value')).val();
         if (!meta || typeof meta.startedAt === 'number' || meta.status === 'finished') return;
-        console.log('No start time after both seats were taken; writing it');
         await ref.child('meta').update({
           status: 'playing',
           startedAt: firebase.database.ServerValue.TIMESTAMP,
@@ -303,14 +422,12 @@ export class OnlineManager {
 
   sendMove(move) {
     if (!this.gameRef) return;
-    // Write at the current total move count
     const idx = this.appliedMoveCount;
     const data = {
       fromRow: move.from.row, fromCol: move.from.col,
       toRow: move.to.row, toCol: move.to.col,
       t: firebase.database.ServerValue.TIMESTAMP,
     };
-    console.log(`Sending move: ${idx} (${data.fromRow},${data.fromCol})→(${data.toRow},${data.toCol})`);
     this.gameRef.child(`moves/${idx}`).set(data).catch((e) => console.error('Move refused:', e));
     this.appliedMoveCount = idx + 1;
   }
@@ -322,8 +439,6 @@ export class OnlineManager {
 
   sendGameResult(result) {
     if (!this.gameRef) return;
-    // Both sides write the result they reached; the rules take the first and accept the same
-    // one again, and turn down a different one.
     const data = { type: result.type };
     if (result.winner) data.winner = result.winner;
     if (result.type === 'resign') data.t = firebase.database.ServerValue.TIMESTAMP;
@@ -331,19 +446,24 @@ export class OnlineManager {
       .catch((e) => console.warn('Result not written:', e.message));
   }
 
-  /** Resign the game in progress; the opponent wins. */
   resign() {
     if (!this.gameRef || !this.myColor) return;
     this.endedAt = this.serverNow();
     this.sendGameResult({ type: 'resign', winner: this.myColor === 'red' ? 'black' : 'red' });
   }
 
-  /**
-   * Leave the room. A room nobody joined is deleted; a finished one too when the opponent has
-   * already gone (whoever leaves last clears it away). The presence write queued for a lost
-   * connection is cancelled first, so it cannot bring a deleted room back.
-   */
+  _clearMatchmakingEntry() {
+    const matchRef = this.matchRef;
+    this.matchRef = null;
+    if (matchRef) {
+      matchRef.onDisconnect().cancel()
+        .then(() => matchRef.remove())
+        .catch(() => { matchRef.remove().catch(() => {}); });
+    }
+  }
+
   leave(finished) {
+    this._clearMatchmakingEntry();
     if (!this.gameRef || !this.myColor) { this.cleanup(); return; }
     const ref = this.gameRef;
     const seat = ref.child(`players/${this.myColor}`);
@@ -360,11 +480,12 @@ export class OnlineManager {
   isOnline() { return this.gameRef !== null; }
 
   cleanup() {
+    this._clearMatchmakingEntry();
     if (this.gameRef) {
       this.gameRef.child('moves').off();
       this.gameRef.child('result').off();
       this.gameRef.child('meta/startedAt').off();
-      this.gameRef.child(`players`).off();
+      this.gameRef.child('players').off();
       const opp = this.myColor === 'red' ? 'black' : 'red';
       this.gameRef.child(`players/${opp}/uid`).off();
       this.gameRef.child(`players/${opp}/connected`).off();
@@ -385,7 +506,9 @@ export class OnlineManager {
     this.startedAt = null;
     this.moveTimes = [];
     this.endedAt = null;
-    sessionStorage.removeItem('xiangqi_online');
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem('xiangqi_online');
+    }
   }
 
   _setupPresence() {
@@ -395,6 +518,9 @@ export class OnlineManager {
       if (snap.val() === true) {
         playerRef.onDisconnect().update({ connected: false });
         playerRef.update({ connected: true }).catch(() => {});
+        if (this.matchRef && !this._opponentJoined) {
+          this.matchRef.onDisconnect().remove();
+        }
       }
     });
   }

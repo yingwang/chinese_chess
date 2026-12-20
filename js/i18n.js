@@ -40,12 +40,24 @@ const translations = {
     repetitionDraw: '三次重复局面，和棋。',
     selectSettings: '请选择游戏设置',
     online: '在线对战',
-    createGame: '创建房间',
+    quickMatch: '快速匹配',
+    quickMatchSub: '免输房间号，自动配对在线棋友',
+    matchingOpponent: '正在匹配在线对手...',
+    friendRoom: '好友建房',
+    playRed: '执红',
+    playBlack: '执黑',
+    createGame: '好友建房',
     joinGameBtn: '加入房间',
     gameCode: '房间号:',
-    enterCode: '输入房间号',
-    copyCode: '复制',
+    enterCode: '输入 4 位房间号自动加入',
+    copyCode: '复制房间号',
     codeCopied: '已复制!',
+    shareLink: '分享链接',
+    linkCopied: '链接已复制!',
+    shareText: '来一局中国象棋！房间号 ',
+    pasteJoin: '粘贴加入',
+    clipboardNoCode: '剪贴板中未找到房间号',
+    clipboardDenied: '无法读取剪贴板，请直接在输入框粘贴',
     waiting: '等待对手加入...',
     opponentJoined: '对手已加入!',
     opponentDisconnected: '对手断线',
@@ -58,7 +70,7 @@ const translations = {
     youWin: '你赢了!',
     youLose: '你输了!',
     opponentResigned: '对手认输',
-    invalidCode: '无效房间号',
+    invalidCode: '房间不存在或已过期',
     gameFull: '房间已满',
     connecting: '连接中...',
     gameFinished: '这一局已经结束',
@@ -114,12 +126,24 @@ const translations = {
     repetitionDraw: 'Threefold repetition. Draw.',
     selectSettings: 'Select game settings',
     online: 'Online',
+    quickMatch: 'Quick Match',
+    quickMatchSub: 'Instant match — no room code needed',
+    matchingOpponent: 'Finding an opponent...',
+    friendRoom: 'Create Room',
+    playRed: 'Red',
+    playBlack: 'Black',
     createGame: 'Create Room',
     joinGameBtn: 'Join Room',
     gameCode: 'Room Code:',
-    enterCode: 'Enter room code',
-    copyCode: 'Copy',
+    enterCode: 'Enter 4-digit code to auto-join',
+    copyCode: 'Copy Code',
     codeCopied: 'Copied!',
+    shareLink: 'Share Link',
+    linkCopied: 'Link copied!',
+    shareText: 'Play Chinese Chess with me! Room ',
+    pasteJoin: 'Paste',
+    clipboardNoCode: 'No room code found in clipboard',
+    clipboardDenied: 'Clipboard unavailable — paste into the box',
     waiting: 'Waiting for opponent...',
     opponentJoined: 'Opponent joined!',
     opponentDisconnected: 'Opponent disconnected',
@@ -132,7 +156,7 @@ const translations = {
     youWin: 'You Win!',
     youLose: 'You Lose!',
     opponentResigned: 'Opponent resigned',
-    invalidCode: 'Invalid room code',
+    invalidCode: 'Room not found or expired',
     gameFull: 'Room is full',
     connecting: 'Connecting...',
     gameFinished: 'That game has finished',
@@ -149,7 +173,7 @@ const translations = {
   }
 };
 
-let currentLang = (navigator.language || '').startsWith('zh') ? 'zh' : 'en';
+let currentLang = (typeof navigator !== 'undefined' && (navigator.language || '').startsWith('zh')) ? 'zh' : 'en';
 
 export function t(key) {
   return translations[currentLang][key] || translations.zh[key] || key;
@@ -171,14 +195,13 @@ export function toggleLang() {
 }
 
 function applyTranslations() {
+  if (typeof document === 'undefined') return;
   document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
   document.querySelectorAll('[data-i18n]').forEach(el => {
     const key = el.dataset.i18n;
-    const text = t(key);
-    if (el.tagName === 'OPTION') {
-      el.textContent = text;
-    } else {
-      el.textContent = text;
-    }
+    el.textContent = t(key);
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+    el.placeholder = t(el.dataset.i18nPlaceholder);
   });
 }
